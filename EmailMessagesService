@@ -1,0 +1,1559 @@
+/**
+ *  @author Danieli Feltrin
+ *  @company XCL Company - 2020
+ *  @description Service class for EmailMessage SObject
+ *  @lastOnDemand
+ **/
+public inherited sharing class EmailMessagesService {
+    EmailMessageFilter filter;
+    EmailMessageValidator validator;
+    EmailMessagesSelector selector;
+    FeatureSettingsService featureSettingsService;
+    EmailMessagesEnricher enricher;
+
+    public EmailMessagesService() {
+        this.filter = ((EmailMessageFilter) Injector.getInstance().instantiate(EmailMessageFilter.class));
+        this.validator = ((EmailMessageValidator) Injector.getInstance().instantiate(EmailMessageValidator.class));
+        this.selector = ((EmailMessagesSelector) Injector.getInstance().instantiate(EmailMessagesSelector.class));
+        this.featureSettingsService = ((FeatureSettingsService) Injector.getInstance().instantiate(FeatureSettingsService.class));
+        this.enricher = ((EmailMessagesEnricher) Injector.getInstance().instantiate(EmailMessagesEnricher.class));
+    }
+
+    public static void copyToEmailMessageToHandle(List<EmailMessage> lstEmailMessage, Map<Id, EmailMessage> mapExistingEmailMessage) {
+        List<EmailMessageEvent__e> eventsToPublish = new List<EmailMessageEvent__e>();
+
+        List<EmailMessage> lstEmailMessageSync = new List<EmailMessage>();
+        Map<String, FeatureSetting__mdt> mapEmailHandleMethod = new FeatureSettingsService()
+            .getFeatureByIdentifier(FeatureSettingsSelector.FEATURE_EMAILMESSAGEHANDLEMETHOD);
+
+        for (EmailMessage each : lstEmailMessage) {
+            EmailMessage oldValues = mapExistingEmailMessage == null ? null : mapExistingEmailMessage.get(each.Id);
+            boolean isPrevidencia = (oldValues != null && each.Status == '1' && each.CaseRecordType__c == 'Previdencia');
+            boolean isSACInstitucional = (oldValues != null && each.Status == '1' && each.CaseRecordType__c == 'Previdencia');
+            if (
+                (oldValues == null &&
+                each.Status != '5') ||
+                (oldValues != null &&
+                oldValues.Status == '5' &&
+                oldValues.Status != each.Status) ||
+                (isPrevidencia) ||
+                (isSACInstitucional)
+            ) {
+                FeatureSetting__mdt setting = mapEmailHandleMethod.get(each.CaseRecordType__c);
+                if (setting == null || setting.Value__c == 'async') {
+                    eventsToPublish.add(
+                        new EmailMessageEvent__e(Id__c = each.Id, Type__c = 'copyToEmailMessageToHandle', CurrentUser__c = UserInfo.getUserId())
+                    );
+                    continue;
+                }
+
+                // handle message sync
+                lstEmailMessageSync.add(each);
+            }
+        }
+
+        if (!eventsToPublish.isEmpty()) {
+            EventBus.publish(eventsToPublish);
+        }
+
+        if (!lstEmailMessageSync.isEmpty()) {
+            doCopyToEmailMessageToHandle(lstEmailMessageSync);
+        }
+    }
+
+    public static void doCopyToEmailMessageToHandle(List<EmailMessage> lstEmailMessage) {
+        Database.DMLOptions dmlOptions = new Database.DMLOptions();
+
+        List<EmailMessageToHandle__c> lLstEmailMessageToHandle = new List<EmailMessageToHandle__c>();
+        for (EmailMessage lEmailMessage : lstEmailMessage) {
+            EmailMessageToHandle__c emailMessageToHandle = instaceEmailMessageToHandle(lEmailMessage);
+            emailMessageToHandle.setOptions(dmlOptions);
+            lLstEmailMessageToHandle.add(emailMessageToHandle);
+        }
+
+        if (lLstEmailMessageToHandle.isEmpty()) {
+            return;
+        }
+
+        Database.SaveResult[] lResults = ((DML) Injector.getInstance().instantiate(DML.class)).doInsert(lLstEmailMessageToHandle, false);
+
+        for (Integer i = 0; i < lResults.size(); i++) {
+            Database.SaveResult lSr = lResults[i];
+
+            if (lSr.isSuccess()) {
+                continue;
+            }
+
+            Log__c log = LogFactory.buildSaveResultLog(lSr);
+            log.Type__c = 'Email-to-case';
+
+            LogsService.addLog(log);
+        }
+
+        LogsService.saveLog();
+    }
+
+    public static EmailMessageToHandle__c instaceEmailMessageToHandle(EmailMessage lEmailMessage) {
+        Integer maxLength = EmailMessage.htmlBody.getDescribe().getLength();
+
+        String htmlBodyTruncated = StringUtils.cutStringLength(lEmailMessage.HtmlBody, maxLength - 1);
+        return new EmailMessageToHandle__c(
+            BccAddress__c = lEmailMessage.BccAddress,
+            Case__c = lEmailMessage.ParentId,
+            CcAddress__c = lEmailMessage.CcAddress,
+            EmailType__c = lEmailMessage.EmailType__c != null
+                ? lEmailMessage.EmailType__c
+                : lEmailMessage.EmailTypeFunds__c != null ? lEmailMessage.EmailTypeFunds__c : lEmailMessage.EmailTypeControl__c,
+            FirstOpenedDate__c = lEmailMessage.FirstOpenedDate,
+            FromAddress__c = lEmailMessage.FromAddress,
+            FromName__c = lEmailMessage.FromName,
+            HasAttachment__c = lEmailMessage.HasAttachment,
+            Headers__c = lEmailMessage.Headers,
+            HtmlBody__c = htmlBodyTruncated,
+            Incoming__c = lEmailMessage.Incoming,
+            IsExternallyVisible__c = lEmailMessage.IsExternallyVisible,
+            IsPrivateDraft__c = lEmailMessage.IsPrivateDraft,
+            LastOpenedDate__c = lEmailMessage.LastOpenedDate,
+            RelatedToId__c = lEmailMessage.RelatedToId,
+            Status__c = lEmailMessage.Status,
+            Subject__c = lEmailMessage.Subject,
+            TextBody__c = lEmailMessage.TextBody,
+            ToAddress__c = lEmailMessage.ToAddress,
+            ValidatedFromAddress__c = lEmailMessage.ValidatedFromAddress,
+            Sendtype__c = lEmailMessage.Sendtype__c,
+            SentDate__c = lEmailMessage.SentDate__c,
+            EmailMessageId__c = lEmailMessage.Id,
+            BypassAutomations__c = lEmailMessage.BypassAutomations__c,
+            ReplyToEmailMessageId__c = lEmailMessage.ReplyToEmailMessageId,
+            ReplicatedCase__c = lEmailMessage.ReplicatedCase__c,
+            ThreadId__c = lEmailMessage.ThreadIdentifier,
+            IsComingFromNewSubject__c = lEmailMessage.IsComingFromNewSubject__c,
+            MessageIdentifier__c = lEmailMessage.MessageIdentifier
+        );
+    }
+
+    /**
+     *  @author Felipe Ferreira
+     *  @description Irá retornar um erro para quando o campo 'ToAddress' do Email Messages
+     *  possui algum e-mail diferente dos e-mails internos do btg
+     **/
+    public static void opsOnboardingValidateCaseToAddress(Map<Id, List<Case>> mapCasesByRecordType, Map<Id, List<EmailMessage>> mapCaseToMessage) {
+        List<Case> lstCases = mapCasesByRecordType.get(CasesSelector.RECORDTYPE_OPS_ONBOARDING);
+        if (lstCases == null) {
+            return;
+        }
+
+        for (Case lCase : lstCases) {
+            List<EmailMessage> lstEmailMessage = mapCaseToMessage.get(lCase.Id);
+
+            for (EmailMessage lEmailMessage : lstEmailMessage) {
+                if (
+                    !lEmailMessage.Incoming &&
+                    lEmailMessage.toAddress != null &&
+                    lEmailMessage.EmailType__c == 'internalRequest' &&
+                    lEmailMessage.toAddress.countMatches('@') != lEmailMessage.ToAddress.countMatches('btg')
+                ) {
+                    lEmailMessage.ToAddress.addError(System.label.internalRequestErrorMessage);
+                } else if (
+                    !lEmailMessage.Incoming &&
+                    lEmailMessage.toAddress != null &&
+                    lCase.AccountId != null &&
+                    lEmailMessage.EmailType__c != 'internalRequest'
+                ) {
+                    if (
+                        lCase.Account.PersonEmail != null &&
+                        lCase.Contact.Email != null &&
+                        lEmailMessage.toAddress.countMatches('@') >
+                        lEmailMessage.toAddress.countMatches(lCase.Account.PersonEmail) + lEmailMessage.toAddress.countMatches(lCase.Contact.Email)
+                    ) {
+                        lEmailMessage.toAddress.addError(System.label.emailToClientError);
+                    } else if (
+                        lCase.Account.PersonEmail != null &&
+                        lCase.Contact.Email == null &&
+                        lEmailMessage.toAddress.countMatches('@') > lEmailMessage.toAddress.countMatches(lCase.Account.PersonEmail)
+                    ) {
+                        lEmailMessage.toAddress.addError(System.label.emailToClientError);
+                    }
+                }
+            }
+        }
+    }
+
+    /**
+     *  @author Nícolas Bruno
+     *  @description Validate to address based on parent case
+     **/
+    public static void validateCaseToAddress(List<EmailMessage> lstEmailMessage) {
+        Map<Id, List<EmailMessage>> mapCaseToMessage = new Map<Id, List<EmailMessage>>();
+        for (EmailMessage each : lstEmailMessage) {
+            // check only for outbound emails
+            if (each.Incoming == false) {
+                // Has case id
+                if (
+                    (each.Status == null ||
+                    each.Status == '3' ||
+                    each.Status == '4' ||
+                    each.Status == '5') &&
+                    (each.ToAddress != null ||
+                    each.BccAddress != null) &&
+                    each.ParentId != null
+                ) {
+                    List<EmailMessage> messages = mapCaseToMessage.get(each.ParentId);
+                    if (messages == null) {
+                        messages = new List<EmailMessage>();
+                        mapCaseToMessage.put(each.ParentId, messages);
+                    }
+                    messages.add(each);
+                }
+            }
+        }
+
+        if (!mapCaseToMessage.isEmpty()) {
+            Map<Id, List<Case>> mapCasesByRecordType = new Map<Id, List<Case>>();
+            List<Case> lstCase = ((CasesSelector) Injector.getInstance().instantiate(CasesSelector.class))
+                .selectEmailInfoById(mapCaseToMessage.keySet());
+
+            for (Case each : lstCase) {
+                if (
+                    each.recordTypeId == CasesSelector.RECORDTYPE_PME ||
+                    each.recordTypeId == CasesSelector.RECORDTYPE_PMEB2B ||
+                    each.recordTypeId == CasesSelector.RECORDTYPE_OPS_ONBOARDING
+                ) {
+                    List<Case> values = mapCasesByRecordType.get(each.recordTypeId);
+                    if (values == null) {
+                        values = new List<Case>();
+                        mapCasesByRecordType.put(each.recordTypeId, values);
+                    }
+                    values.add(each);
+                }
+            }
+
+            pmeValidateCaseToAddress(mapCasesByRecordType, mapCaseToMessage);
+            opsOnboardingValidateCaseToAddress(mapCasesByRecordType, mapCaseToMessage);
+        }
+    }
+
+    /**
+     *  @author Diego Abrantes
+     *  @description Validate from address based on related Opportunity
+     **/
+    public static void validatePMEOpportunityFromAddress(List<EmailMessage> lstEmailMessage) {
+        List<EmailMessage> lstEmailMessagesWithOpps = new List<EmailMessage>();
+        Set<Id> setRelatedToIds = new Set<Id>();
+
+        fillListEmailMessageAndSetRelatedToId(lstEmailMessagesWithOpps, setRelatedToIds, lstEmailMessage);
+
+        Map<Id, Opportunity> mapPMEOppsById = new Map<Id, Opportunity>();
+        if (lstEmailMessagesWithOpps != null && !lstEmailMessagesWithOpps.isEmpty()) {
+            for (Opportunity each : (new OpportunitiesSelector()).selectRecordTypeById(setRelatedToIds)) {
+                if (
+                    each.recordTypeId == OpportunitiesSelector.RECORDTYPE_PME_ACTIVATION ||
+                    each.recordTypeId == OpportunitiesSelector.RECORDTYPE_PME_ANTICIPATION
+                ) {
+                    mapPMEOppsById.put(each.Id, each);
+                }
+            }
+        }
+
+        SettingPME__c setting = SettingPME__c.getOrgDefaults();
+        String pmeOpportunityEmail = setting.OpportunityEmailFromAddress__c;
+        if (!mapPMEOppsById.isEmpty()) {
+            for (EmailMessage each : lstEmailMessagesWithOpps) {
+                Opportunity relatedOpp = mapPMEOppsById.get(each.RelatedToId);
+                if (relatedOpp != null && each.FromAddress != pmeOpportunityEmail) {
+                    each.FromAddress.addError(System.Label.PMEFromAddressEmailLabel);
+                }
+            }
+        }
+    }
+
+    public static Set<String> generateE2CAddresses() {
+        Set<String> e2cAddresses = new Set<String>{
+            'resolveai@btgpactual.com',
+            'suporteb2c@necton.com.br',
+            'credito.digital@btgpactual.com',
+            'parceiros.empresas@btgpactual.com',
+            'sh-digital-cadastro@btgpactual.com',
+            'ol-credito-digital@btgpactual.com',
+            'atendimento.empresas@btgpactual.com',
+            'comissoes@btgpactual.com',
+            'middle.digital@btgpactual.com',
+            'performance.advisors@btgpactual.com',
+            'middle.cambio@btgpactual.com',
+            'euresolvopme@btgpactual.com',
+            'implantacaoempresas@btgpactual.com',
+            'sh-monitoramentopme@btgpactual.com',
+            'pendencias.onboardingpme@btgpactual.com',
+            'resolvefopa@btgpactual.com',
+            'atendimento.corporate@btgpactual.com',
+            'sh-capacitacao@btgpactual.com',
+            'ol-capacitacao@btgpactual.com'
+        };
+
+        List<EmailToQueue__mdt> emailToQueue = EmailToQueue__mdt.getAll().values();
+
+        for (EmailToQueue__mdt fundsEmailAddress : emailToQueue) {
+            if (fundsEmailAddress.Email__c != null) {
+                e2cAddresses.add(fundsEmailAddress.Email__c.toLowerCase());
+            }
+        }
+        return e2cAddresses;
+    }
+
+    public static void createChildCase(List<EmailMessage> lstEmailMessage) {
+        List<Log__c> logsError = new List<Log__c>();
+        try {
+            Database.DMLOptions dml = new Database.DMLOptions();
+            dml.allowFieldTruncation = true;
+
+            Set<String> e2cAddresses = generateE2CAddresses();
+
+            Set<Id> caseIds = new Set<Id>();
+            Map<EmailMessage, Set<String>> repliedEmailMessages = new Map<EmailMessage, Set<String>>();
+            Set<String> recipientAddresses = null;
+            Set<String> setThreadIdentifier = new Set<String>();
+
+            for (EmailMessage eachEmailMessage : lstEmailMessage) {
+                recipientAddresses = new Set<String>();
+                if (eachEmailMessage.Status == '5')
+                    continue;
+                if (eachEmailMessage.ToAddress != null)
+                    recipientAddresses.addAll(eachEmailMessage.ToAddress.toLowerCase().deleteWhitespace().split(';'));
+                if (eachEmailMessage.CcAddress != null)
+                    recipientAddresses.addAll(eachEmailMessage.CcAddress.toLowerCase().deleteWhitespace().split(';'));
+                if (eachEmailMessage.BccAddress != null)
+                    recipientAddresses.addAll(eachEmailMessage.BccAddress.toLowerCase().deleteWhitespace().split(';'));
+                recipientAddresses.retainAll(e2cAddresses);
+
+                caseIds.add(eachEmailMessage.ParentId);
+                repliedEmailMessages.put(eachEmailMessage, recipientAddresses);
+                setThreadIdentifier.add(eachEmailMessage.ThreadIdentifier);
+            }
+
+            if (caseIds.isEmpty()) {
+                return;
+            }
+
+            Map<Id, Case> id2CaseMap = new Map<Id, Case>(
+                ((CasesSelector) Injector.getInstance().instantiate(CasesSelector.class)).selectCasesByIds(caseIds)
+            );
+
+            List<EmailMessage> lstExintingEmailMessages = ((EmailMessagesSelector) Injector.getInstance().instantiate(EmailMessagesSelector.class))
+                .selectByThreadIdentifier(setThreadIdentifier);
+
+            Map<String, Map<Id, Set<Id>>> mapExinstingThreads = new Map<String, Map<Id, Set<Id>>>();
+            Map<Id, Set<String>> mapCaseMessages = new Map<Id, Set<String>>();
+
+            for (EmailMessage each : lstExintingEmailMessages) {
+                Map<Id, Set<Id>> mapCurrentThread = mapExinstingThreads.get(each.ThreadIdentifier);
+                if (mapCurrentThread == null) {
+                    mapCurrentThread = new Map<Id, Set<Id>>();
+                    mapExinstingThreads.put(each.ThreadIdentifier, mapCurrentThread);
+                }
+
+                Set<Id> setCases = mapCurrentThread.get(each.Parent.RecordTypeId);
+                if (setCases == null) {
+                    setCases = new Set<Id>();
+                    mapCurrentThread.put(each.Parent.RecordTypeId, setCases);
+                }
+
+                setCases.add(each.ParentId);
+
+                Set<String> setCaseMessages = mapCaseMessages.get(each.ParentId);
+                if (setCaseMessages == null) {
+                    setCaseMessages = new Set<String>();
+                    mapCaseMessages.put(each.ParentId, setCaseMessages);
+                }
+
+                setCaseMessages.add(each.MessageIdentifier);
+            }
+
+            Map<String, Transfer_Case__mdt> mapTransferCase = ((TransferCasesService) Injector.getInstance().instantiate(TransferCasesService.class))
+                .getAllMappedByEmail();
+            Map<String, Schema.RecordTypeInfo> mapRecordTypeInfo = Schema.SObjectType.Case.getRecordTypeInfosByDeveloperName();
+
+            Set<String> setQueues = new Set<String>();
+            Set<String> setSlaProcessName = new Set<String>();
+            for (Transfer_Case__mdt each : mapTransferCase.values()) {
+                if (String.isNotBlank(each.QueueDeveloperName__c)) {
+                    setQueues.add(each.QueueDeveloperName__c);
+                }
+                if (String.isNotBlank(each.SlaProcessName__c)) {
+                    setSlaProcessName.add(each.SlaProcessName__c);
+                }
+            }
+
+            Map<String, Id> mapQueues = new Map<String, Id>();
+            List<Group> lstGroup = ((GroupSelector) Injector.getInstance().instantiate(GroupSelector.class))
+                .selectQueueByDeveloperName(new List<String>(setQueues));
+            for (Group each : lstGroup) {
+                mapQueues.put(each.DeveloperName, each.Id);
+            }
+
+            Map<String, Id> mapEntitlement = new Map<String, Id>();
+            if (!setSlaProcessName.isEmpty()) {
+                List<Entitlement> lstEntitlement = ((EntitlementsSelector) Injector.getInstance().instantiate(EntitlementsSelector.class))
+                    .selectActiveBySlaProcessName(setSlaProcessName);
+                for (Entitlement each : lstEntitlement) {
+                    mapEntitlement.put(each.SlaProcess.Name, each.Id);
+                }
+            }
+
+            Map<Integer, Case> casesToBeCreated = new Map<Integer, Case>();
+            List<EmailMessage> messageToDelete = new List<EmailMessage>();
+            Map<Integer, EmailMessage> mapEmailsClone = new Map<Integer, EmailMessage>();
+            Map<Id, EmailMessage> mapEmailSource = new Map<Id, EmailMessage>();
+            Map<String, Set<Id>> mapThreadReplics = new Map<String, Set<Id>>();
+            Set<Id> fundsRTs = CasesSelector.SET_RECORDTYPE_FUNDS;
+            Integer countToKey = 0;
+
+            for (EmailMessage repliedEmail : repliedEmailMessages.keySet()) {
+                Case relatedCase = id2CaseMap.get(repliedEmail.ParentId);
+
+                if (relatedCase.RecordTypeId == CasesSelector.RECORDTYPE_CX_COMPLAINTS) {
+                    continue;
+                }
+
+                Map<Id, Set<Id>> mapCurrentThread = mapExinstingThreads.get(repliedEmail.ThreadIdentifier);
+                Set<Id> setThreadReplics = mapThreadReplics.get(repliedEmail.MessageIdentifier);
+                if (setThreadReplics == null) {
+                    setThreadReplics = new Set<Id>();
+                    mapThreadReplics.put(repliedEmail.MessageIdentifier, setThreadReplics);
+                }
+
+                Set<String> clonedCases = new Set<String>();
+                Set<String> allE2CAddresses = repliedEmailMessages.get(repliedEmail);
+
+                for (String e2cAddress : repliedEmailMessages.get(repliedEmail)) {
+                    Transfer_Case__mdt transferCase = mapTransferCase.get(e2cAddress);
+
+                    if (transferCase != null && String.isNotBlank(transferCase.RecordTypeDeveloperName__c)) {
+                        Schema.RecordTypeInfo recordTypeInfo = mapRecordTypeInfo.get(transferCase.RecordTypeDeveloperName__c);
+                        if (recordTypeInfo != null) {
+                            if (
+                                relatedCase.RecordTypeId == recordTypeInfo.getRecordTypeId() &&
+                                (!relatedCase.IsClosed ||
+                                (!fundsRTs.contains(recordTypeInfo.getRecordTypeId()) &&
+                                relatedCase.IsClosed &&
+                                allE2CAddresses.size() > 1))
+                            ) {
+                                continue;
+                            }
+
+                            Set<Id> setCaseId = mapCurrentThread?.get(recordTypeInfo.getRecordTypeId());
+                            String clonedCaseKey = (String.valueOf(relatedCase.Id)) + (String.valueOf(relatedCase.RecordTypeId));
+
+                            if (
+                                (fundsRTs.contains(relatedCase.RecordTypeId) &&
+                                repliedEmail.EmailTypeFunds__c != 'Encerramento' &&
+                                relatedCase.IsClosed &&
+                                !clonedCases.contains(clonedCaseKey)) ||
+                                ((!fundsRTs.contains(relatedCase.RecordTypeId) || !relatedCase.IsClosed) &&
+                                (setCaseId == null || (setCaseId != null && setCaseId.isEmpty())) &&
+                                !setThreadReplics.contains(recordTypeInfo.getRecordTypeId()))
+                            ) {
+                                setThreadReplics.add(recordTypeInfo.getRecordTypeId());
+
+                                Case newCase = new Case(
+                                    RecordTypeId = relatedCase.IsClosed ? relatedCase.RecordTypeId : recordTypeInfo.getRecordTypeId(),
+                                    ParentId = relatedCase.Id,
+                                    AccountId = relatedCase.AccountId,
+                                    ContactId = relatedCase.ContactId,
+                                    Origin = relatedCase.Origin,
+                                    Subject = repliedEmail.Subject,
+                                    Description = relatedCase.Description,
+                                    SuppliedEmail = relatedCase.SuppliedEmail,
+                                    Status = 'New',
+                                    Priority = 'Medium',
+                                    DateTimeFirstAnswer__c = Datetime.now(),
+                                    CreatedFromEmailReply__c = true
+                                );
+
+                                Id ownerId = mapQueues.get(transferCase.QueueDeveloperName__c);
+                                if (ownerId != null) {
+                                    newCase.OwnerId = relatedCase.IsClosed ? relatedCase.OwnerId : ownerId;
+                                }
+
+                                Id entitlementId = mapQueues.get(transferCase.SlaProcessName__c);
+                                if (entitlementId != null) {
+                                    newCase.EntitlementId = entitlementId;
+                                }
+
+                                Boolean parentRecordTypeFunds = fundsRTs.contains(relatedCase.RecordTypeId);
+                                if (fundsRTs.contains(recordTypeInfo.getRecordTypeId())) {
+                                    fillCaseFunds(repliedEmail, newCase, parentRecordTypeFunds);
+                                }
+
+                                newCase.GenericLog__c = repliedEmail.Id;
+
+                                if (relatedCase.IsClosed && parentRecordTypeFunds) {
+                                    messageToDelete.add(repliedEmail);
+                                }
+
+                                casesToBeCreated.put(countToKey, newCase);
+                                clonedCases.add(clonedCaseKey);
+                                mapEmailSource.put(repliedEmail.Id, repliedEmail);
+
+                                EmailMessage cloneEmail = repliedEmail.clone();
+
+                                if (fundsRTs.contains(relatedCase.RecordTypeId) && relatedCase.IsClosed) {
+                                    cloneEmail.IsComingFromNewSubject__c = true;
+                                }
+
+                                cloneEmail.ValidatedFromAddress = null;
+                                cloneEmail.Incoming = true;
+                                cloneEmail.ParentId = null;
+                                cloneEmail.RelatedToId = null;
+                                cloneEmail.Status = '0';
+
+                                cloneEmail.setOptions(dml);
+                                mapEmailsClone.put(countToKey, cloneEmail);
+                            } else if (setCaseId != null && !setCaseId.isEmpty()) {
+                                Id parentId = new List<Id>(setCaseId)[0];
+                                Set<String> setCaseMessages = mapCaseMessages.get(parentId);
+
+                                if (setCaseMessages != null && setCaseMessages.contains(repliedEmail.MessageIdentifier)) {
+                                    continue;
+                                }
+
+                                mapEmailSource.put(repliedEmail.Id, repliedEmail);
+                                EmailMessage cloneEmail = repliedEmail.clone();
+                                cloneEmail.ParentId = parentId;
+                                cloneEmail.RelatedToId = parentId;
+                                cloneEmail.ValidatedFromAddress = null;
+                                cloneEmail.Incoming = true;
+                                cloneEmail.setOptions(dml);
+                                mapEmailsClone.put(countToKey, cloneEmail);
+                            }
+                            countToKey++;
+                        }
+                    }
+                }
+            }
+            List<Database.SaveResult> results = new List<Database.SaveResult>();
+            if (!casesToBeCreated.isEmpty()) {
+                results.addAll(((DML) Injector.getInstance().instantiate(DML.class)).doInsert(casesToBeCreated.values(), false));
+
+                if (!mapEmailsClone.isEmpty()) {
+                    List<Case> listCasesToUpdate = new List<Case>();
+                    for (Integer key : casesToBeCreated.keySet()) {
+                        Case iCase = casesToBeCreated.get(key);
+
+                        if (iCase.Id == null) {
+                            mapEmailsClone.remove(key);
+                            continue;
+                        }
+                        EmailMessage lEmailMessage = mapEmailsClone.get(key);
+
+                        lEmailMessage.ParentId = iCase.Id;
+                        lEmailMessage.RelatedToId = iCase.Id;
+                    }
+
+                    if (!mapEmailsClone.isEmpty()) {
+                        results.addAll(((DML) Injector.getInstance().instantiate(DML.class)).doInsert(mapEmailsClone.values(), false));
+                    }
+
+                    for (Integer key : casesToBeCreated.keySet()) {
+                        Case iCase = casesToBeCreated.get(key);
+                        EmailMessage lEmailMessage = mapEmailsClone.get(key);
+
+                        if (lEmailMessage == null && lEmailMessage?.Id == null) {
+                            continue;
+                        }
+
+                        listCasesToUpdate.add(new Case(Id = iCase.Id, SourceId = lEmailMessage.Id));
+                    }
+
+                    if (listCasesToUpdate != null && !listCasesToUpdate.isEmpty()) {
+                        results.addAll(((DML) Injector.getInstance().instantiate(DML.class)).doUpdate(listCasesToUpdate, false));
+                    }
+                }
+            } else if (!mapEmailsClone.isEmpty()) {
+                Set<Id> idsCaseChild = new Set<Id>();
+                for (EmailMessage lEmail : mapEmailsClone.values()) {
+                    idsCaseChild.add(lEmail.ParentId);
+                }
+
+                Map<Id, Case> id2CaseChildMap = new Map<Id, Case>(
+                    ((CasesSelector) Injector.getInstance().instantiate(CasesSelector.class)).selectCasesByIds(idsCaseChild)
+                );
+                for (EmailMessage lEmail : mapEmailsClone.values()) {
+                    Case relatedCase = id2CaseChildMap.get(lEmail.ParentId);
+                    if (fundsRTs.contains(relatedCase.RecordTypeId)) {
+                        lEmail.ReplicatedCase__c = true;
+                    }
+                }
+
+                results.addAll(((DML) Injector.getInstance().instantiate(DML.class)).doInsert(mapEmailsClone.values(), false));
+            }
+
+            if (!mapEmailSource.isEmpty()) {
+                Map<Id, Set<Id>> mapEmailAttachments = new Map<Id, Set<Id>>();
+
+                List<ContentDocumentLink> lstContentDocumentLink = ((ContentDocumentLinksSelector) Injector.getInstance()
+                        .instantiate(ContentDocumentLinksSelector.class))
+                    .getByLinkedEntityId(new List<Id>(mapEmailSource.keySet()));
+
+                if (!lstContentDocumentLink.isEmpty()) {
+                    List<ContentDocumentLink> lstContentDocumentLinkToClone = new List<ContentDocumentLink>();
+                    for (ContentDocumentLink cdl : lstContentDocumentLink) {
+                        MapsUtils.addToSet(mapEmailAttachments, cdl.LinkedEntityId, cdl.ContentDocumentId);
+                    }
+                    for (EmailMessage emailSource : mapEmailSource.values()) {
+                        Set<Id> setContentDocumentId = mapEmailAttachments.get(emailSource.Id);
+                        if (setContentDocumentId == null) {
+                            continue;
+                        }
+                        for (EmailMessage emailCloned : mapEmailsClone.values()) {
+                            if (emailCloned?.Id != null && emailSource.MessageIdentifier == emailCloned.MessageIdentifier) {
+                                for (Id contentDocumentId : setContentDocumentId) {
+                                    ContentDocumentLink cdlEmail = ((ContentDocumentLinksService) Injector.getInstance()
+                                            .instantiate(ContentDocumentLinksService.class))
+                                        .buildContentDocumentLinkCopy(contentDocumentId, emailCloned.Id, 'V', 'AllUsers');
+
+                                    lstContentDocumentLinkToClone.add(cdlEmail);
+
+                                    ContentDocumentLink cdlCase = ((ContentDocumentLinksService) Injector.getInstance()
+                                            .instantiate(ContentDocumentLinksService.class))
+                                        .buildContentDocumentLinkCopy(contentDocumentId, emailCloned.ParentId, 'V', 'AllUsers');
+                                    lstContentDocumentLinkToClone.add(cdlCase);
+                                }
+                            }
+                        }
+                    }
+                    if (!lstContentDocumentLinkToClone.isEmpty()) {
+                        results.addAll(((DML) Injector.getInstance().instantiate(DML.class)).doInsert(lstContentDocumentLinkToClone, false));
+                    }
+                }
+            }
+            if (results != null && !results.isEmpty()) {
+                for (Database.SaveResult sr : results) {
+                    if (!sr.isSuccess()) {
+                        // Operation failed, so get all errors
+                        for (Database.Error err : sr.getErrors()) {
+                            logsError.add(
+                                new Log__c(
+                                    Type__c = 'Email-to-case',
+                                    Error__c = 'Error: ' +
+                                        err.getMessage() +
+                                        ' - fields: ' +
+                                        err.getFields() +
+                                        ' - Status code: ' +
+                                        err.getStatusCode(),
+                                    Exception__c = true
+                                )
+                            );
+                        }
+                    }
+                }
+            }
+            if (!messageToDelete.isEmpty()) {
+                ((DML) Injector.getInstance().instantiate(DML.class)).doDelete(messageToDelete);
+            }
+        } catch (Exception ex) {
+            logsError.add(
+                new Log__c(Type__c = 'Email-to-case', Error__c = 'Error: ' + ex.getMessage() + ' - line: ' + ex.getLineNumber(), Exception__c = true)
+            );
+        } finally {
+            if (logsError != null && !logsError.isEmpty()) {
+                ((DML) Injector.getInstance().instantiate(DML.class)).doInsert(logsError);
+            }
+        }
+    }
+
+    /**
+     *  @author Nícolas Bruno
+     * 
+     *  @description Validate to address based on PMEs criterias
+     **/
+    private static void pmeValidateCaseToAddress(Map<Id, List<Case>> mapCasesByRecordType, Map<Id, List<EmailMessage>> mapCaseToMessage) {
+        List<Case> lstCasePME = mapCasesByRecordType.get(CasesSelector.RECORDTYPE_PME);
+        List<Case> lstCasePMEB2B = mapCasesByRecordType.get(CasesSelector.RECORDTYPE_PMEB2B);
+
+        List<Case> lstCase = new List<Case>();
+        Set<String> setCaseType = new Set<String>();
+
+        Map<Id, Set<String>> mapEmailMessageCCByParent = new Map<Id, Set<String>>();
+        List<EmailMessage> lstEmailMessagesByParent = new EmailMessagesSelector()
+            .getEmailMessageBasedOnParent(new List<Id>(mapCaseToMessage.keySet()));
+
+        for (EmailMessage each : lstEmailMessagesByParent) {
+            MapsUtils.addAllToSet(mapEmailMessageCCByParent, each.ParentId, emailAddress(each));
+        }
+
+        if (lstCasePME != null && !lstCasePME.isEmpty()) {
+            lstCase.addAll(lstCasePME);
+        }
+
+        if (lstCasePMEB2B != null && !lstCasePMEB2B.isEmpty()) {
+            lstCase.addAll(lstCasePMEB2B);
+        }
+
+        if (!lstCase.isEmpty()) {
+            Set<String> setWhiteList = new Set<String>();
+            Set<String> setPreWhiteList = new Set<String>();
+
+            List<Spam_Email__c> lstWhiteList = ((EmailControlSelector) Injector.getInstance().instantiate(EmailControlSelector.class))
+                .selectWhiteListByRecordTypeId(new Set<Id>{ CasesSelector.RECORDTYPE_PME, CasesSelector.RECORDTYPE_PMEB2B });
+
+            for (Spam_Email__c each : lstWhiteList) {
+                if (String.isNotBlank(each.Email__c) && each.CaseType__c != null) {
+                    setPreWhiteList.add(cleanEmail(each.Email__c));
+                    setCaseType.add(each.CaseType__c);
+                    continue;
+                }
+
+                if (String.isNotBlank(each.Email__c) && each.CaseType__c == null) {
+                    setWhiteList.add(cleanEmail(each.Email__c));
+                    continue;
+                }
+            }
+
+            Map<Id, Set<String>> mapAccountContactEmails = new Map<Id, Set<String>>();
+            for (Case eachCase : lstCase) {
+                if (eachCase.AccountId != null) {
+                    mapAccountContactEmails.put(eachCase.AccountId, null);
+                }
+            }
+
+            if (!mapAccountContactEmails.isEmpty()) {
+                List<AccountContactRelation> relations = ((AccountContactRelationsSelector) Injector.getInstance()
+                        .instantiate(AccountContactRelationsSelector.class))
+                    .selectContactEmailByAccountId(mapAccountContactEmails.keySet());
+                for (AccountContactRelation each : relations) {
+                    Set<String> values = mapAccountContactEmails.get(each.AccountId);
+                    if (values == null) {
+                        values = new Set<String>();
+                        mapAccountContactEmails.put(each.AccountId, values);
+                    }
+                    values.add(cleanEmail(each.Contact.Email));
+                }
+            }
+
+            for (Case eachCase : lstCase) {
+                Set<String> allowedAddresses = new Set<String>{};
+
+                if (eachCase.AccountId == null && eachCase.ContactId == null) {
+                    continue;
+                }
+
+                Set<String> setEmailsThread = mapEmailMessageCCByParent.get(eachCase.Id);
+                if (setEmailsThread != null && !setEmailsThread.isEmpty()) {
+                    allowedAddresses.addAll(setEmailsThread);
+                }
+                // add todos do caso no Allowed Cases
+
+                if (!setWhiteList.isEmpty()) {
+                    allowedAddresses.addAll(setWhiteList);
+                }
+
+                if (!setPreWhiteList.isEmpty() && !setCaseType.isEmpty() && setCaseType.contains(eachCase.Type)) {
+                    allowedAddresses.addAll(setPreWhiteList);
+                }
+
+                if (eachCase.SuppliedEmail != null) {
+                    allowedAddresses.add(cleanEmail(eachCase.SuppliedEmail));
+                }
+
+                if (eachCase.Contact?.Email != null) {
+                    allowedAddresses.add(cleanEmail(eachCase.Contact.Email));
+                }
+
+                if (eachCase.Account != null) {
+                    if (eachCase.Account.BusinessEmail__c != null) {
+                        allowedAddresses.add(cleanEmail(eachCase.Account.BusinessEmail__c));
+                    }
+                    if (eachCase.Account.OtherEmail__c != null) {
+                        allowedAddresses.add(cleanEmail(eachCase.Account.OtherEmail__c));
+                    }
+                    if (eachCase.Account.PersonEmail != null) {
+                        allowedAddresses.add(cleanEmail(eachCase.Account.PersonEmail));
+                    }
+
+                    if (!mapAccountContactEmails.isEmpty()) {
+                        Set<String> emails = mapAccountContactEmails.get(eachCase.AccountId);
+                        if (emails != null && !emails.isEmpty()) {
+                            allowedAddresses.addAll(emails);
+                        }
+                    }
+                }
+
+                for (EmailMessage eachMessage : mapCaseToMessage.get(eachCase.Id)) {
+                    List<String> lstInvalidEmails = new List<String>();
+
+                    Set<String> setEmailMessageAddresses = emailAddress(eachMessage);
+
+                    for (String eachAddress : setEmailMessageAddresses) {
+                        if (!allowedAddresses.contains(eachAddress)) {
+                            lstInvalidEmails.add(eachAddress);
+                        }
+                    }
+
+                    if (!lstInvalidEmails.isEmpty()) {
+                        String invalidEmails = String.join(lstInvalidEmails, ', ');
+                        eachMessage.ToAddress.addError(System.label.PMEInvalidToAddressError + ': ' + invalidEmails);
+                    }
+                }
+            }
+        }
+    }
+
+    private static String cleanEmail(String email) {
+        return email.trim().toLowerCase();
+    }
+
+    private static Set<String> addressToSet(String adresses) {
+        Set<String> setEmailMessageAddresses = new Set<String>();
+
+        if (String.isNotBlank(adresses)) {
+            String splitExp = adresses.contains(';') ? ';' : ',';
+
+            for (String address : adresses.split(splitExp)) {
+                if (String.isNotBlank(address)) {
+                    setEmailMessageAddresses.add(cleanEmail(address));
+                }
+            }
+        }
+
+        return setEmailMessageAddresses;
+    }
+
+    private static Set<String> emailAddress(EmailMessage email) {
+        Set<String> setEmailMessageAddresses = new Set<String>();
+
+        if (String.isNotBlank(email.FromAddress)) {
+            setEmailMessageAddresses.addAll(addressToSet(email.FromAddress));
+        }
+
+        if (String.isNotBlank(email.ToAddress)) {
+            setEmailMessageAddresses.addAll(addressToSet(email.ToAddress));
+        }
+
+        if (String.isNotBlank(email.CcAddress)) {
+            setEmailMessageAddresses.addAll(addressToSet(email.CcAddress));
+        }
+
+        if (String.isNotBlank(email.BccAddress)) {
+            setEmailMessageAddresses.addAll(addressToSet(email.BccAddress));
+        }
+
+        return setEmailMessageAddresses;
+    }
+
+    /**
+     *  @author Lucas Oliveira dos Santos Silva
+     *  @description Method created to call Flow to insert EmailMessage records
+     *  @lastOnDemand SFOFF-4
+     **/
+    public static List<EmailMessage> callFlowToInsertEmailMessages(List<EmailMessage> emailMessages) {
+        Flow.Interview.EmailMessage_DML_Executor executorFlow;
+        Map<String, Object> mapInputFlow = new Map<String, Object>();
+        mapInputFlow.put('emailMessages', emailMessages);
+        mapInputFlow.put('dmlType', 'Insert');
+        executorFlow = new Flow.Interview.EmailMessage_DML_Executor(mapInputFlow);
+        executorFlow.start();
+        emailMessages = (List<EmailMessage>) executorFlow.getVariableValue('emailMessages');
+        return emailMessages;
+    }
+
+    public static void validadeCaseToNotDuplicate(List<EmailMessage> lstEmailMessage) {
+        Map<String, EmailMessage> mapEmailMessage = new Map<String, EmailMessage>();
+
+        for (EmailMessage emailMessage : lstEmailMessage) {
+            if (emailMessage.Incoming && String.isNotBlank(emailMessage.MessageIdentifier) && String.isNotBlank(emailMessage.ThreadIdentifier)) {
+                mapEmailMessage.put(emailMessage.MessageIdentifier, emailMessage);
+            }
+        }
+
+        if (mapEmailMessage.isEmpty()) {
+            return;
+        }
+
+        List<EmailMessage> lstEmailMessageValue = EmailMessagesSelector.selectEmailMessagesByMessageIdentifier(mapEmailMessage.keySet());
+
+        for (EmailMessage emailMessage : lstEmailMessageValue) {
+            EmailMessage value = mapEmailMessage.get(emailMessage.MessageIdentifier);
+
+            if (
+                emailMessage.MessageIdentifier == value.MessageIdentifier &&
+                emailMessage.ThreadIdentifier == value.ThreadIdentifier &&
+                emailMessage.RelatedToId == value.RelatedToId &&
+                emailMessage.Id != value.Id &&
+                !value.IsComingFromNewSubject__c
+            ) {
+                value.addError('Email na mesma thread | EmailMessage Id: ' + emailMessage.Id);
+            }
+        }
+    }
+
+    public void avoidDuplicateRecordsOfEmailsIncoming(List<EmailMessage> emails) {
+        emails = this.filter.byRecordTypeNotFunds(emails);
+        emails = (List<EmailMessage>) this.filter.byMessageIdentifierNotBlank(
+            this.filter.byThreadIdentifierNotBlank(this.filter.byValue(emails, 'Incoming', true))
+        );
+
+        emails = filter.byValue(emails, 'IsComingFromNewSubject__c', false);
+
+        if (emails == null || emails.isEmpty())
+            return;
+
+        Map<String, FeatureSetting__mdt> featureByIdentifier = this.featureSettingsService.getFeatureByIdentifier(
+            FeatureSettingsSelector.FEATURE_EMAILMESSAGEAVOIDDUPLICATEWMETHOD
+        );
+
+        emails = this.filter.byRecordTypesAuthorized(emails, featureByIdentifier.keySet());
+
+        if (emails == null || emails.isEmpty())
+            return;
+
+        Map<String, EmailMessage> emailByThreadIdentifier = this.filter.groupEmailByThreadIdentifier(emails);
+
+        List<EmailMessage> mailFinded = this.selector.selectByThreadIdentifier(emailByThreadIdentifier.keySet());
+
+        if (mailFinded.isEmpty())
+            return;
+
+        for (EmailMessage mailMessage : mailFinded) {
+            EmailMessage mailIncoming = emailByThreadIdentifier.get(mailMessage.ThreadIdentifier);
+
+            if (this.validator.isSameEmailToClientDifferent(mailIncoming, mailMessage)) {
+                mailIncoming.addError('Email já vinculado em outro Caso | CaseId ' + mailMessage.ParentId);
+            }
+        }
+    }
+
+    /**
+     *  @author Vitória Farias
+     *  @description Insere anexos de outbound emails na oportunidade
+     **/
+    public static void cloneAttachmentsToOpportunity(List<EmailMessage> lstEmailMessage) {
+        List<EmailMessage> lstEmailMessagesWithOpps = new List<EmailMessage>();
+        Set<Id> setRelatedToIds = new Set<Id>();
+
+        fillListEmailMessageAndSetRelatedToId(lstEmailMessagesWithOpps, setRelatedToIds, lstEmailMessage);
+
+        Map<Id, Opportunity> mapDigitalCreditOppsById = new Map<Id, Opportunity>();
+        if (lstEmailMessagesWithOpps != null && !lstEmailMessagesWithOpps.isEmpty()) {
+            for (
+                Opportunity each : ((OpportunitiesSelector) Injector.getInstance().instantiate(OpportunitiesSelector.class))
+                    .selectRecordTypeById(setRelatedToIds)
+            ) {
+                if (each.recordTypeId == OpportunitiesSelector.RECORDTYPE_DIGITAL_CREDIT) {
+                    mapDigitalCreditOppsById.put(each.Id, each);
+                }
+            }
+        }
+
+        Map<Id, EmailMessage> mapEmailMessageById = new Map<Id, EmailMessage>();
+        for (EmailMessage each : lstEmailMessagesWithOpps) {
+            Opportunity relatedOpp = mapDigitalCreditOppsById.get(each.RelatedToId);
+            if (relatedOpp != null) {
+                mapEmailMessageById.put(each.Id, each);
+            }
+        }
+
+        if (mapEmailMessageById.isEmpty()) {
+            return;
+        }
+
+        Map<Id, List<ContentDocument>> mapEmailMessageIdToContentDocuments = ((EmailMessagesService) Injector.getInstance()
+                .instantiate(EmailMessagesService.class))
+            .getAttachments(mapEmailMessageById.keySet());
+
+        if (mapEmailMessageIdToContentDocuments != null && !mapEmailMessageIdToContentDocuments.isEmpty()) {
+            List<ContentDocumentLink> lstNewContentDocumentLink = new List<ContentDocumentLink>();
+            for (Id iEmailMessage : mapEmailMessageById.keySet()) {
+                EmailMessage emailMessage = mapEmailMessageById.get(iEmailMessage);
+                List<ContentDocument> lstContentDocument = mapEmailMessageIdToContentDocuments.get(iEmailMessage);
+
+                if (lstContentDocument != null && !lstContentDocument.isEmpty()) {
+                    for (ContentDocument iContentDocument : lstContentDocument) {
+                        ContentDocumentLink newContentDocumentLink = new ContentDocumentLink();
+                        newContentDocumentLink.ContentDocumentId = iContentDocument.Id;
+                        newContentDocumentLink.LinkedEntityId = emailMessage.RelatedToId;
+                        newContentDocumentLink.ShareType = 'V';
+                        newContentDocumentLink.Visibility = 'AllUsers';
+                        lstNewContentDocumentLink.add(newContentDocumentLink);
+                    }
+                }
+            }
+
+            if (!lstNewContentDocumentLink.isEmpty()) {
+                ((DML) Injector.getInstance().instantiate(DML.class)).doUpsert(lstNewContentDocumentLink, ContentDocumentLink.Id, false);
+            }
+        }
+    }
+
+    public static void fillListEmailMessageAndSetRelatedToId(
+        List<EmailMessage> lstEmailMessagesWithOpps,
+        Set<Id> setRelatedToIds,
+        List<EmailMessage> lstEmailMessage
+    ) {
+        for (EmailMessage each : lstEmailMessage) {
+            if (each.Incoming == false) {
+                if (
+                    each.FromAddress != null &&
+                    each.RelatedToId != null &&
+                    each.RelatedToId.getSObjectType().getDescribe().getName() == 'Opportunity'
+                ) {
+                    lstEmailMessagesWithOpps.add(each);
+                    setRelatedToIds.add(each.RelatedToId);
+                }
+            }
+        }
+    }
+
+    public void validateCaseFromAddress(List<EmailMessage> lstEmailMessage) {
+        Map<Id, List<EmailMessage>> mapCaseToMessage = new Map<Id, List<EmailMessage>>();
+        for (EmailMessage each : lstEmailMessage) {
+            if (each.Incoming == false) {
+                // Has relatedTo id
+                if (each.ValidatedFromAddress != null) {
+                    List<EmailMessage> messages = mapCaseToMessage.get(each.ParentId);
+
+                    if (messages == null) {
+                        messages = new List<EmailMessage>();
+                        mapCaseToMessage.put(each.ParentId, messages);
+                    }
+                    messages.add(each);
+                }
+            }
+        }
+
+        if (mapCaseToMessage.isEmpty()) {
+            return;
+        }
+
+        List<Case> lstCases = ((CasesSelector) Injector.getInstance().instantiate(CasesSelector.class))
+            .selectASingleCaseById(mapCaseToMessage.keySet());
+
+        Set<String> setRecordTypeDeveloperName = new Set<String>();
+
+        for (Case lCase : lstCases) {
+            setRecordTypeDeveloperName.add(lCase.RecordType.DeveloperName);
+        }
+
+        List<EmailActionConfig__c> lstEmailActionConfig = ((EmailActionConfigSelector) Injector.getInstance()
+                .instantiate(EmailActionConfigSelector.class))
+            .getEmailConfigByCaseRecordTypeDeveloperName(setRecordTypeDeveloperName);
+
+        if (lstEmailActionConfig.isEmpty()) {
+            return;
+        }
+
+        User userConfig = ((UsersSelector) Injector.getInstance().instantiate(UsersSelector.class)).currentUser();
+
+        for (Case lCase : lstCases) {
+            EmailActionConfig__c emailActionConfig = getEmailConfig(lstEmailActionConfig, lCase?.Origin, lCase?.Type, userConfig?.Island__c);
+
+            if (String.isNotBlank(emailActionConfig.FromAddress__c)) {
+                List<EmailMessage> lstEmailMessageFiltred = mapCaseToMessage.get(lCase.Id);
+
+                for (EmailMessage lEmailMessage : lstEmailMessageFiltred) {
+                    if (lEmailMessage.ValidatedFromAddress != emailActionConfig.FromAddress__c) {
+                        lEmailMessage.ValidatedFromAddress.addError('Por favor usar o e-mail ' + emailActionConfig.FromAddress__c);
+                    }
+                }
+            }
+        }
+    }
+
+    public Map<Id, List<ContentDocument>> getAttachments(Set<Id> setEmailMessageId) {
+        Set<Id> setLinkedEntityId = new Set<Id>();
+        setLinkedEntityId.addAll(setEmailMessageId);
+
+        Map<Id, Id> mapContentDocumentToEmailMessageId = new Map<Id, Id>();
+        Map<Id, List<ContentDocument>> mapEmailMessageIdToContentDocuments = new Map<Id, List<ContentDocument>>();
+
+        List<ContentDocumentLink> lstContentDocumentLink = ((ContentDocumentLinksSelector) Injector.getInstance()
+                .instantiate(ContentDocumentLinksSelector.class))
+            .getByLinkedEntityId(new List<Id>(setLinkedEntityId));
+        if (lstContentDocumentLink != null && !lstContentDocumentLink.isEmpty()) {
+            for (ContentDocumentLink iContentDocumentLink : lstContentDocumentLink) {
+                mapContentDocumentToEmailMessageId.put(iContentDocumentLink.ContentDocumentId, iContentDocumentLink.LinkedEntityId);
+            }
+
+            List<ContentDocument> lstContentDocument = ((ContentDocumentsSelector) Injector.getInstance().instantiate(ContentDocumentsSelector.class))
+                .selectById(mapContentDocumentToEmailMessageId.keySet());
+            for (ContentDocument iContentDocument : lstContentDocument) {
+                Id contentDocumentId = mapContentDocumentToEmailMessageId.get(iContentDocument.Id);
+                List<ContentDocument> values = mapEmailMessageIdToContentDocuments.get(contentDocumentId);
+                values = values != null ? values : new List<ContentDocument>();
+                values.add(iContentDocument);
+
+                mapEmailMessageIdToContentDocuments.put(contentDocumentId, values);
+            }
+        }
+        return mapEmailMessageIdToContentDocuments;
+    }
+
+    public static void validateDigitalCreditOpportunityToAddress(List<EmailMessage> lstEmailMessage) {
+        List<EmailMessage> lstEmailMessagesWithOpps = new List<EmailMessage>();
+        Set<Id> setRelatedToIds = new Set<Id>();
+        for (EmailMessage each : lstEmailMessage) {
+            if (
+                each.Incoming == false &&
+                each.Status == '3' &&
+                each.ToAddress != null &&
+                each.RelatedToId != null &&
+                each.RelatedToId.getSObjectType().getDescribe().getName() == 'Opportunity'
+            ) {
+                lstEmailMessagesWithOpps.add(each);
+                setRelatedToIds.add(each.RelatedToId);
+            }
+        }
+
+        Map<Id, Opportunity> mapDigitalCreditOppsById = new Map<Id, Opportunity>();
+        if (lstEmailMessagesWithOpps != null && !lstEmailMessagesWithOpps.isEmpty()) {
+            for (
+                Opportunity each : ((OpportunitiesSelector) Injector.getInstance().instantiate(OpportunitiesSelector.class))
+                    .selectRecordTypeById(new Set<Id>(setRelatedToIds))
+            ) {
+                if (each.recordTypeId == OpportunitiesSelector.RECORDTYPE_DIGITAL_CREDIT) {
+                    mapDigitalCreditOppsById.put(each.Id, each);
+                }
+            }
+        }
+
+        if (!mapDigitalCreditOppsById.isEmpty()) {
+            for (EmailMessage each : lstEmailMessagesWithOpps) {
+                Opportunity relatedOpp = mapDigitalCreditOppsById.get(each.RelatedToId);
+                if (
+                    relatedOpp != null &&
+                    (each.ToAddress.contains(System.Label.DigitalCreditEmail) || each.ToAddress.contains(System.Label.DigitalCreditEmailOL))
+                ) {
+                    each.ToAddress.addError('Remova a caixa de crédito do destinatário');
+                }
+            }
+        }
+    }
+
+    public Boolean emailWasSendedTo(EmailMessage emailMessage, String toAddress) {
+        if (!String.isBlank(toAddress)) {
+            List<String> lsToAddress = toAddress.split(',');
+
+            for (String address : lsToAddress) {
+                Boolean containsToAddress = String.isNotBlank(emailMessage.ToAddress) && emailMessage.ToAddress.contains(address);
+                Boolean containsCcAddress = String.isNotBlank(emailMessage.CcAddress) && emailMessage.CcAddress.contains(address);
+
+                if (containsToAddress || containsCcAddress) {
+                    return true;
+                }
+            }
+
+            return false;
+        } else
+            return false;
+    }
+
+    /**
+     *  @author Felipe Gouvea
+     *  @description Evita criacao de caso duplicado
+     *  @description
+     **/
+    public void checkForSpamsCustom(List<EmailMessage> lstEmailMessage) {
+        String exchangeSpamEmail = SettingMiddle__c.getOrgDefaults().MiddleExchangeSpamEmail__c;
+        Map<Id, EmailMessage> mapEmail = new Map<Id, EmailMessage>();
+
+        for (EmailMessage each : lstEmailMessage) {
+            if (each.Incoming) {
+                mapEmail.put(each.ParentId, each);
+            }
+        }
+
+        if (!mapEmail.keySet().isEmpty()) {
+            List<Case> lstCase = ((CasesSelector) Injector.getInstance().instantiate(CasesSelector.class)).selectById(mapEmail.keySet());
+            if (!lstCase.isEmpty()) {
+                for (Case eachCase : lstCase) {
+                    EmailMessage eachEmail = mapEmail.get(eachCase.Id);
+                    if (eachCase.RecordTypeId == CasesSelector.RECORDTYPE_MIDDLE_EXCHANGE && eachCase.Origin == 'Email') {
+                        if (eachCase.SourceId != eachEmail.Id) {
+                            continue;
+                        }
+                        if (!this.emailWasSendedTo(eachEmail, exchangeSpamEmail)) {
+                            eachEmail.addError('Case prevent from being created by the spam check.');
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /**
+     *  @author Thomaz Toledo
+     *  @description Obtém um mapa com endereços de email do "Para" e "Cópia", desconsiderando o endereço de email do
+     *  usuário executor e do endereço de email do email-to-case relativo ao tipo de registro do caso
+     **/
+    public static Map<String, String> getAddressesMap(EmailMessage message, Case caso) {
+        if (message.ToAddress == null) {
+            return null;
+        }
+
+        List<EmailMessage> lastMessageList = ((EmailMessagesSelector) Injector.getInstance().instantiate(EmailMessagesSelector.class))
+            .getAllEmailEmailMessageBasedOnParent(caso.Id);
+
+        Map<Id, Transfer_Case__mdt> rtParameterMap = TransferCasesService.getAllMappedByRecordTypeId();
+
+        if (lastMessageList.isEmpty()) {
+            return new Map<String, String>{ 'To' => message.ToAddress, 'Cc' => message.CcAddress };
+        }
+
+        EmailMessage lastMessage = lastMessageList.get(0);
+        Set<String> toAddress = new Set<String>(message.ToAddress.split(';'));
+
+        if (lastMessage.ToAddress != null) {
+            for (String lastMessageToAddress : lastMessage.ToAddress.split(';')) {
+                if (!toAddress.contains(lastMessageToAddress)) {
+                    toAddress.add(lastMessageToAddress.replaceAll('(\\s+)', ''));
+                }
+            }
+        }
+
+        Transfer_Case__mdt transferCase = rtParameterMap.get(caso.RecordTypeId);
+
+        if (transferCase != null) {
+            toAddress.remove(transferCase.Email__c);
+        }
+
+        return new Map<String, String>{ 'To' => String.join(new List<String>(toAddress), ','), 'Cc' => lastMessage.CcAddress };
+    }
+
+    public static void assureThreadIdentifier(List<EmailMessage> newEmailMessages) {
+        Map<String, FeatureSetting__mdt> mapAssureEmailThreadIdMethod = new FeatureSettingsService()
+            .getFeatureByIdentifier(FeatureSettingsSelector.FEATURE_ASSUREDRAFTEMAILTHREADID);
+
+        Map<Id, String> parentThreadIdMap = new Map<Id, String>();
+        for (EmailMessage message : newEmailMessages) {
+            FeatureSetting__mdt setting = mapAssureEmailThreadIdMethod.get(message.CaseRecordType__c);
+            if (setting != null) {
+                parentThreadIdMap.put(message.ParentId, '');
+            }
+        }
+
+        if (parentThreadIdMap.isEmpty()) {
+            return;
+        }
+
+        List<EmailMessage> existingEmailMessages = ((EmailMessagesSelector) Injector.getInstance().instantiate(EmailMessagesSelector.class))
+            .getEmailMessagesByParentExcludingDraft(parentThreadIdMap.keySet());
+
+        if (existingEmailMessages.isEmpty()) {
+            return;
+        }
+
+        parentThreadIdMap.clear();
+
+        for (EmailMessage message : existingEmailMessages) {
+            if (!parentThreadIdMap.containsKey(message.ParentId)) {
+                parentThreadIdMap.put(message.ParentId, message.ThreadIdentifier);
+            }
+        }
+
+        for (EmailMessage message : newEmailMessages) {
+            message.ThreadIdentifier = parentThreadIdMap.get(message.ParentId);
+        }
+    }
+
+    public static void setLastAnswerDate(List<EmailMessage> lstMails) {
+        DML dml = (DML) Injector.getInstance().instantiate(DML.class);
+        List<Case> casesToUpdate = new List<Case>();
+        try {
+            if (!lstMails.isEmpty()) {
+                for (EmailMessage iMail : lstMails) {
+                    if (iMail.CaseRecordType__c == 'AtendimentoSalesOpsDigitalB2C' && iMail.Incoming == false) {
+                        Case c = new Case();
+                        c.Id = iMail.ParentId;
+                        c.AnswerDate__c = Datetime.now();
+
+                        casesToUpdate.add(c);
+                    }
+                }
+            }
+
+            if (!casesToUpdate.isEmpty()) {
+                dml.doUpdate(casesToUpdate);
+            }
+        } catch (Exception ex) {
+            if (ex.getTypeName() == 'System.DmlException') {
+                lstMails[0].addError('Ocorreu o seguinte erro: ' + ex.getDmlMessage(0) + ' (' + ex.getDmlType(0) + ' - ' + ex.getDmlId(0) + ')');
+            } else {
+                lstMails[0].addError('Ocorreu o seguinte erro: ' + ex.getMessage());
+            }
+        }
+    }
+
+    public static void setStageWaitResponse(List<EmailMessage> lstMails) {
+        DML dml = (DML) Injector.getInstance().instantiate(DML.class);
+        List<Case> casesToUpdate = new List<Case>();
+        Set<Id> caseIds = new Set<Id>();
+        try {
+            if (!lstMails.isEmpty()) {
+                for (EmailMessage iMail : lstMails) {
+                    if (iMail.ParentId != null && iMail.CaseRecordType__c == 'AtendimentoSalesOpsDigitalB2C' && iMail.Incoming == true) {
+                        caseIds.add(iMail.ParentId);
+                    }
+                }
+
+                List<String> lCaseStatus = new List<String>{
+                    'Em validação',
+                    'Em tratativa',
+                    'Impedido',
+                    'Aguardando resposta',
+                    'Em conclusão',
+                    'Concluído'
+                };
+                if (!caseIds.isEmpty()) {
+                    List<Case> lstCases = ((CasesSelector) Injector.getInstance().instantiate(CasesSelector.class)).selectCasesByIds(caseIds);
+                    for (Case c : lstCases) {
+                        Case cs = new Case();
+                        cs.Id = c.Id;
+                        cs.Status = 'New';
+                        if (lCaseStatus.contains(c.Status)) {
+                            cs.Status = 'Aguardando resposta';
+                        }
+                        casesToUpdate.add(cs);
+                    }
+                }
+            }
+
+            if (!casesToUpdate.isEmpty()) {
+                dml.doUpdate(casesToUpdate);
+            }
+        } catch (Exception ex) {
+            if (ex.getTypeName() == 'System.DmlException') {
+                lstMails[0].addError('Ocorreu o seguinte erro: ' + ex.getDmlMessage(0) + ' (' + ex.getDmlType(0) + ' - ' + ex.getDmlId(0) + ')');
+            } else {
+                lstMails[0].addError('Ocorreu o seguinte erro: ' + ex.getMessage());
+            }
+        }
+    }
+
+    private EmailActionConfig__c getEmailConfig(List<EmailActionConfig__c> lstEmailActionConfig, String origin, String type, String department) {
+        EmailActionConfig__c emailActionConfig = new EmailActionConfig__c();
+
+        // Picklist Case Type Values
+        if (!String.isBlank(type)) {
+            Map<String, String> mapCasePicklistType = new Map<String, String>();
+            Schema.DescribeFieldResult caseTypeDescribe = Case.Type.getDescribe();
+            List<Schema.PicklistEntry> typePickListValues = caseTypeDescribe.getPickListValues();
+            for (Schema.PicklistEntry typePickList : typePickListValues) {
+                mapCasePicklistType.put(typePickList.getValue(), typePickList.getLabel());
+            }
+
+            type = mapCasePicklistType?.get(type);
+        }
+
+        if (!String.isBlank(origin)) {
+            // Picklist Case Origin Values
+            Map<String, String> mapCasePicklistOrigin = new Map<String, String>();
+            Schema.DescribeFieldResult caseOriginDescribe = Case.Origin.getDescribe();
+            List<Schema.PicklistEntry> originPickListValues = caseOriginDescribe.getPickListValues();
+            for (Schema.PicklistEntry originPickList : originPickListValues) {
+                mapCasePicklistOrigin.put(originPickList.getValue(), originPickList.getLabel());
+            }
+
+            origin = mapCasePicklistOrigin?.get(origin);
+        }
+
+        for (EmailActionConfig__c emailActionConfigBD : lstEmailActionConfig) {
+            if (
+                emailActionConfigBD?.CaseType__c == type &&
+                emailActionConfigBD?.CaseOrigin__c == origin &&
+                emailActionConfigBD.Island__c == department
+            ) {
+                emailActionConfig = emailActionConfigBD;
+                break;
+            } else if (
+                emailActionConfigBD?.Island__c == department &&
+                emailActionConfigBD?.CaseOrigin__c == origin &&
+                String.isBlank(emailActionConfigBD?.CaseType__c)
+            ) {
+                emailActionConfig = emailActionConfigBD;
+                break;
+            } else if (
+                emailActionConfigBD?.Island__c == department &&
+                emailActionConfigBD?.CaseType__c == type &&
+                String.isBlank(emailActionConfigBD?.CaseOrigin__c)
+            ) {
+                emailActionConfig = emailActionConfigBD;
+                break;
+            } else if (
+                emailActionConfigBD?.CaseOrigin__c == origin &&
+                emailActionConfigBD?.CaseType__c == type &&
+                String.isBlank(emailActionConfigBD?.Island__c)
+            ) {
+                emailActionConfig = emailActionConfigBD;
+                break;
+            } else if (
+                (emailActionConfigBD?.Island__c == department &&
+                String.isBlank(emailActionConfigBD?.CaseOrigin__c) &&
+                String.isBlank(emailActionConfigBD?.CaseType__c)) ||
+                (emailActionConfigBD?.CaseOrigin__c == origin &&
+                String.isBlank(emailActionConfigBD?.Island__c) &&
+                String.isBlank(emailActionConfigBD?.CaseType__c)) ||
+                (emailActionConfigBD?.CaseType__c == type &&
+                String.isBlank(emailActionConfigBD?.Island__c) &&
+                String.isBlank(emailActionConfigBD?.CaseOrigin__c))
+            ) {
+                emailActionConfig = emailActionConfigBD;
+                break;
+            }
+        }
+        return emailActionConfig;
+    }
+
+    public static void verifyPermissionEdit(List<EmailMessage> lstMails) {
+        User userProfileName = ((UsersSelector) Injector.getInstance().instantiate(UsersSelector.class))
+            .selectProfileNameByUserProfileId(new Set<Id>{ UserInfo.getProfileId() })[0];
+
+        if (
+            userProfileName.Profile.Name == 'Integração' ||
+            userProfileName.Profile.Name == 'Admin' ||
+            userProfileName.Profile.Name == 'Developer' ||
+            !FeatureToggleService.isEnabled(FeatureToggle__c.EnableEmailSendingRule__c)
+        ) {
+            return;
+        }
+
+        Set<Id> caseIds = new Set<Id>();
+        for (EmailMessage email : lstMails) {
+            if (email.ParentId != null && email.ParentId.getSObjectType() == Case.SObjectType) {
+                caseIds.add(email.ParentId);
+            }
+        }
+
+        if (caseIds.isEmpty()) {
+            return;
+        }
+
+        List<Case> lstCase = ((CasesSelector) Injector.getInstance().instantiate(CasesSelector.class)).getCaseInfoById(caseIds);
+
+        for (Case c : lstCase) {
+            if (!CasesSelector.SET_RECORDTYPE_FUNDS.contains(c.RecordTypeId)) {
+                caseIds.remove(c.Id);
+            }
+        }
+
+        List<UserRecordAccess> lstUserAccess = ((UserRecordAccessSelector) Injector.getInstance().instantiate(UserRecordAccessSelector.class))
+            .getUserAcessByIds(caseIds, UserInfo.getUserId());
+
+        Map<Id, UserRecordAccess> mUserAcess = new Map<Id, UserRecordAccess>();
+        for (UserRecordAccess acess : lstUserAccess) {
+            mUserAcess.put(acess.RecordId, acess);
+        }
+
+        for (EmailMessage email : lstMails) {
+            if (email.ParentId != null && email.ParentId.getSObjectType() == Case.SObjectType) {
+                UserRecordAccess access = mUserAcess.get(email.ParentId);
+                if (access == null && caseIds.contains(email.ParentId)) {
+                    email.addError(
+                        'Você não possui as permissões necessárias para enviar emails nesse registro. Consulte seu administrador para obter ajuda.'
+                    );
+                }
+            }
+        }
+    }
+
+    public static void checkSpamAutoRules(List<EmailMessage> emailMessages) {
+        Set<Id> caseIds = new Set<Id>();
+
+        Set<String> caseRTs = new Set<String>();
+
+        for (EmailMessage email : emailMessages) {
+            caseIds.add(email.ParentId);
+        }
+
+        if (caseIds.isEmpty()) {
+            return;
+        }
+
+        List<Case> cases = ((CasesSelector) Injector.getInstance().instantiate(CasesSelector.class)).selectCasesByIds(caseIds);
+
+        for (Case item : cases) {
+            caseRTs.add(item.RecordType.DeveloperName);
+        }
+
+        if (caseRTs.isEmpty()) {
+            return;
+        }
+
+        (((AutomaticRuleManagement) Injector.getInstance().instantiate(AutomaticRuleManagement.class)).checkSpam(emailMessages, caseRTs));
+    }
+
+    public static void fillCaseFunds(EmailMessage repliedEmail, Case newCase, Boolean parentRecordTypeFunds) {
+        newCase.SuppliedEmail = repliedEmail.FromAddress;
+        newCase.AccountId = null;
+        newCase.ContactId = null;
+        newCase.Origin = 'Email';
+        newCase.Priority = 'Low';
+        newCase.TabulationType__c = '';
+        newCase.TabulationCategory__c = '';
+        newCase.TabulationSubCategory__c = '';
+
+        if (!parentRecordTypeFunds) {
+            newCase.ParentId = null;
+        }
+    }
+    /**
+     *  @author Acacio Medeiros
+     *  @description Atualiza o caso com o tipo Staff ou Onboarding de acordo com condições especificas
+     **/
+    public static void updateCaseType(List<EmailMessage> lstEmailMessage) {
+        SettingQueus__c settingQueue = SettingQueus__c.getOrgDefaults();
+        if (settingQueue == null || String.isBlank(settingQueue.QueuePMESpecialistAttendance__c)) {
+            return; //Early return to prevent error when custom setting is not assigned
+        }
+
+        //Create Set with Allowed Emails for this automation
+        EmailToCaseRouting__c settingEmailToCaseRouting = EmailToCaseRouting__c.getOrgDefaults();
+        if (settingEmailToCaseRouting == null || String.isBlank(settingEmailToCaseRouting.AllowedEmails__c)) {
+            return; //Early return to prevent error when custom setting is not assigned
+        }
+        Set<String> allowedEmails = new Set<String>();
+        for (String email : settingEmailToCaseRouting.AllowedEmails__c.split(',')) {
+            allowedEmails.add(email.trim());
+        }
+
+        Set<Id> setParentId = new Set<Id>();
+        for (EmailMessage em : lstEmailMessage) {
+            if (em.ParentId != null) {
+                setParentId.add(em.ParentId);
+            }
+        }
+
+        if (!setParentId.isEmpty()) {
+            Map<Id, Case> mapCasesById = new Map<Id, Case>();
+            for (Case parentCase : ((CasesSelector) Injector.getInstance().instantiate(CasesSelector.class)).selectByIdInfoCase(setParentId)) {
+                mapCasesById.put(parentCase.Id, parentCase);
+            }
+            if (!mapCasesById.isEmpty()) {
+                List<Case> casesToUpd = new List<Case>();
+
+                for (EmailMessage em : lstEmailMessage) {
+                    Case c = mapCasesById.get(em.ParentId);
+                    Boolean isAllowedEmail = false;
+
+                    for (String email : em.ToAddress.split(';')) {
+                        if (allowedEmails.contains(email.trim())) {
+                            isAllowedEmail = true;
+                        }
+                    }
+
+                    if (
+                        c.RecordTypeId == CasesSelector.RECORDTYPE_PME &&
+                        c.Origin == 'Email' &&
+                        isAllowedEmail &&
+                        (c.OwnerId == settingQueue.QueuePMESpecialistAttendance__c ||
+                        c.OwnerId == settingQueue.QueuePMEOnboardingPendencies__c)
+                    ) {
+                        c.Type = c.OwnerId == settingQueue.QueuePMESpecialistAttendance__c
+                            ? 'Staff'
+                            : c.OwnerId == settingQueue.QueuePMEOnboardingPendencies__c ? 'Onboarding' : c.OwnerId;
+                        casesToUpd.add(c);
+                    }
+                }
+                ((DML) Injector.getinstance().instantiate(DML.class)).doUpdate(casesToUpd, false);
+            }
+        }
+    }
+}
